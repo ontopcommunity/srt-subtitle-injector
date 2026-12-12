@@ -1,5 +1,5 @@
 /* ============================================================================
- * SRT Subtitle Injector v1.1 — chèn phụ đề .srt vào video đang phát
+ * SRT Subtitle Injector v1.2 — chèn phụ đề .srt vào video đang phát
  * ----------------------------------------------------------------------------
  * CÁCH DÙNG (dán 1 dòng vào console của DevTools):
  *   fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/subtitle-injector.js')
@@ -62,13 +62,16 @@
  *   Gõ tên phim → bấm Tìm → bấm 1 kết quả để xem danh sách ngôn ngữ
  *   (tiếng Việt lên đầu) → bấm 1 ngôn ngữ là tải file .srt về và chạy
  *   phụ đề luôn, không cần tải file về máy trước.
- *   Vì subtitlecat.com chặn đọc từ web khác (CORS), script tải qua proxy
- *   RIÊNG trên shop ontopdz.shop (/api/subtitle-proxy) trước — tải hộ bằng
- *   server, không giới hạn lượt nên luôn tải được; rớt thì mới đua các
- *   đường công cộng (r.jina.ai cho trang HTML, api.cors.lol / allorigins /
- *   codetabs cho file .srt), đường nào trả về nội dung đúng trước thì lấy
- *   ngay (thường 2–3 giây), nội dung sai (trang báo lỗi) bị loại; nếu tất
- *   cả đều bận thì báo rõ lý do từng đường, đợi 1 phút rồi bấm lại.
+ *   Vì subtitlecat.com chặn đọc từ web khác (CORS) và nhiều trang xem
+ *   phim chặn luôn kết nối ra ngoài bằng CSP, script tải qua shop
+ *   ontopdz.shop bằng 3 đường đua nhau: fetch thẳng proxy riêng
+ *   (/api/subtitle-proxy), iframe cầu nối (/subtitle-bridge, qua được
+ *   CSP connect-src), thẻ script JSONP (qua được cả frame-src). Cả ba
+ *   rớt mới đua các đường công cộng (r.jina.ai cho trang HTML,
+ *   api.cors.lol / allorigins / codetabs cho file .srt), đường nào trả
+ *   về nội dung đúng trước thì lấy ngay (thường 2–3 giây), nội dung sai
+ *   (trang báo lỗi) bị loại; nếu tất cả đều bận thì báo rõ lý do từng
+ *   đường kèm CSP của trang, đợi 1 phút rồi bấm lại.
  *
  * CHẶN QUẢNG CÁO NHẢY TRANG (mặc định BẬT, tắt được bằng tick trong bảng):
  *   Chặn cửa sổ bật ra (window.open), chặn bấm vào link quảng cáo sang
@@ -702,22 +705,152 @@
     if (kind === 'srt') return /\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->/.test(text);   // phải có mốc giờ SRT
     return !needle || text.indexOf(needle) !== -1;
   }
-  // Đường tải phụ đề: thử proxy RIÊNG trên shop trước (tải hộ bằng server,
-  // không CORS, không giới hạn lượt — luôn tải được), rớt thì mới đua các
-  // proxy công cộng miễn phí (jina cho HTML; allorigins/codetabs/cors.lol
-  // cho .srt — bọn này hay chết hoặc bị giới hạn lượt nên không trông cậy
-  // được một mình). Đường nào trả về nội dung đúng trước thì lấy ngay.
+  // Đường tải phụ đề — nhiều lớp để trang xem phim chặn kiểu nào cũng lọt:
+  //   1) fetch thẳng proxy riêng trên shop (nhanh nhất).
+  //   2) iframe cầu nối ontopdz.shop/subtitle-bridge: trang chặn fetch
+  //      bằng CSP connect-src thì iframe thường vẫn qua được frame-src;
+  //      trang cầu nối cùng origin với shop nên tự fetch proxy rồi
+  //      postMessage nội dung về.
+  //   3) thẻ <script> JSONP (format=js): trang chặn cả connect-src lẫn
+  //      frame-src thì script-src thường lỏng hơn.
+  // Đường 1 chạy trước, 2+3 khởi động trễ 2,5 giây (hoặc ngay khi 1 rớt),
+  // đường nào trả nội dung đúng trước lấy ngay. Cả ba rớt mới đua proxy
+  // công cộng miễn phí như cũ.
+  let lastCspBlock = '';
+  document.addEventListener('securitypolicyviolation', (e) => {
+    lastCspBlock = (e.violatedDirective || 'CSP') + ' chặn ' + (e.blockedURI || 'kết nối ra ngoài');
+  });
+  async function transportFetch(rawUrl, fails) {
+    try {
+      const r = await fetch(`${PROXY_BASE}/api/subtitle-proxy?url=${encodeURIComponent(rawUrl)}`,
+        { signal: AbortSignal.timeout(15000) });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return await r.text();
+    } catch (e) {
+      fails.push('shop-fetch: ' + (e && e.message ? e.message : 'lỗi mạng'));
+      throw e;
+    }
+  }
+  let bridgeFrame = null, bridgeReady = null, bridgeSeq = 0;
+  const bridgeWaiters = new Map();
+  window.addEventListener('message', (e) => {
+    if (e.origin !== PROXY_BASE || !e.data) return;
+    if (e.data.type === 'srt-bridge-result' && bridgeWaiters.has(e.data.id)) {
+      const w = bridgeWaiters.get(e.data.id);
+      bridgeWaiters.delete(e.data.id);
+      if (e.data.ok) w.resolve(e.data.text);
+      else w.reject(new Error(e.data.error || 'cầu nối lỗi'));
+    }
+  });
+  function ensureBridge() {
+    if (bridgeFrame && bridgeFrame.isConnected && bridgeReady) return bridgeReady;
+    bridgeFrame = document.createElement('iframe');
+    bridgeFrame.style.cssText = 'display:none;width:0;height:0;border:0;position:absolute;';
+    bridgeFrame.src = PROXY_BASE + '/subtitle-bridge';
+    bridgeReady = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('iframe cầu nối bị chặn (frame-src)')), 6000);
+      const onMsg = (e) => {
+        if (e.origin === PROXY_BASE && e.data && e.data.type === 'srt-bridge-ready') {
+          clearTimeout(timer);
+          window.removeEventListener('message', onMsg);
+          resolve(bridgeFrame);
+        }
+      };
+      window.addEventListener('message', onMsg);
+      bridgeFrame.addEventListener('error', () => {
+        clearTimeout(timer);
+        window.removeEventListener('message', onMsg);
+        reject(new Error('không tải được iframe cầu nối'));
+      }, { once: true });
+    });
+    // Lần sau gọi lại mà cầu nối đã chết thì tạo lại từ đầu.
+    bridgeReady.catch(() => { bridgeFrame = null; bridgeReady = null; });
+    (document.body || document.documentElement).appendChild(bridgeFrame);
+    return bridgeReady;
+  }
+  async function transportBridge(rawUrl, fails) {
+    try {
+      const frame = await ensureBridge();
+      const id = 'b' + (++bridgeSeq) + '-' + Date.now();
+      const text = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          bridgeWaiters.delete(id);
+          reject(new Error('cầu nối quá 20 giây không trả lời'));
+        }, 20000);
+        bridgeWaiters.set(id, {
+          resolve: (t) => { clearTimeout(timer); resolve(t); },
+          reject: (err) => { clearTimeout(timer); reject(err); },
+        });
+        frame.contentWindow.postMessage(
+          { type: 'srt-bridge-fetch', id, url: rawUrl }, PROXY_BASE);
+      });
+      return text;
+    } catch (e) {
+      fails.push('shop-bridge: ' + (e && e.message ? e.message : 'lỗi'));
+      throw e;
+    }
+  }
+  let jsonpSeq = 0;
+  function transportJsonp(rawUrl, fails) {
+    return new Promise((resolve, reject) => {
+      const cb = '__srtJsonp' + (++jsonpSeq) + '_' + Date.now();
+      const script = document.createElement('script');
+      const timer = setTimeout(() => done(new Error('script JSONP quá 15 giây')), 15000);
+      function done(err, text) {
+        clearTimeout(timer);
+        delete window[cb];
+        script.remove();
+        if (err) {
+          fails.push('shop-jsonp: ' + err.message);
+          reject(err);
+        } else resolve(text);
+      }
+      window[cb] = (text) => {
+        if (typeof text === 'string' && text) done(null, text);
+        else done(new Error('proxy trả rỗng'));
+      };
+      script.onerror = () => done(new Error('thẻ script bị chặn (script-src)'));
+      script.src = `${PROXY_BASE}/api/subtitle-proxy?format=js&cb=${cb}&url=${encodeURIComponent(rawUrl)}`;
+      (document.head || document.documentElement).appendChild(script);
+    });
+  }
   async function fetchTextVia(rawUrl, kind, needle) {
     const enc = encodeURIComponent(rawUrl);
-    // 1) Proxy riêng (8 giây) — đường chính, phải đúng nội dung mới nhận.
+    const fails = [];
+    lastCspBlock = '';
+    let settled = false;
+    const validate = async (p) => {
+      const text = await p;
+      if (!isGoodCatText(text, kind, needle)) throw new Error('nội dung không đúng');
+      return text;
+    };
+    const delayed = (ms, fn) => new Promise((resolve, reject) => {
+      let started = false;
+      const start = () => {
+        if (started) return;
+        started = true;
+        if (settled) return reject(new Error('đã có đường khác xong'));
+        validate(fn()).then(resolve, reject);
+      };
+      const timer = setTimeout(start, ms);
+      // Đường fetch rớt nhanh (CSP chặn là rớt ngay) thì khởi động
+      // đường dự phòng luôn, không đợi hết thời gian trễ.
+      fetchJob.catch(() => { clearTimeout(timer); start(); });
+    });
+    const fetchJob = validate(transportFetch(rawUrl, fails));
     try {
-      const r = await fetch(`${PROXY_BASE}/api/subtitle-proxy?url=${enc}`, { signal: AbortSignal.timeout(8000) });
-      if (r.ok) {
-        const text = await r.text();
-        if (isGoodCatText(text, kind, needle)) return text;
-      }
-    } catch (_) { /* rớt xuống đua proxy công cộng */ }
-    // 2) Đua song song các proxy công cộng (mỗi đường 10 giây).
+      const text = await Promise.any([
+        fetchJob,
+        delayed(2500, () => transportBridge(rawUrl, fails)),
+        delayed(2500, () => transportJsonp(rawUrl, fails)),
+      ]);
+      settled = true;
+      return text;
+    } catch (_) {
+      settled = true;
+      /* cả ba đường shop đều rớt — đua proxy công cộng */
+    }
+    // Đua song song các proxy công cộng (mỗi đường 10 giây).
     const tries = [{ url: rawUrl, name: 'trực tiếp' }];
     if (kind === 'html') {
       tries.push({ url: 'https://r.jina.ai/' + rawUrl, name: 'jina', headers: { 'X-Return-Format': 'html' } });
@@ -727,7 +860,6 @@
       { url: 'https://api.codetabs.com/v1/proxy?quest=' + enc, name: 'codetabs' },
       { url: 'https://api.cors.lol/?url=' + enc, name: 'cors.lol' }
     );
-    const fails = ['shop-proxy: không tải được'];
     const jobs = tries.map(t => (async () => {
       try {
         const r = await fetch(t.url, { headers: t.headers || {}, signal: AbortSignal.timeout(10000) });
@@ -743,6 +875,7 @@
     try {
       return await Promise.any(jobs);
     } catch (_) {
+      if (lastCspBlock) fails.push('CSP trang này: ' + lastCspBlock);
       fetchTextVia.lastError = fails.join(' | ');   // để báo đúng lý do từng đường
       return null;
     }

@@ -34,7 +34,7 @@ Trong bảng có khung **"🔍 Tìm phụ đề (SubtitleCat)"**:
 2. Bấm 1 kết quả → hiện list ngôn ngữ (tiếng Việt lên đầu, rồi English, rồi các tiếng khác).
 3. Bấm 1 ngôn ngữ → file `.srt` được tải về và **chạy phụ đề luôn** (đồng thời lưu sẵn trong máy như file tự chọn).
 
-Vì subtitlecat.com chặn đọc từ web khác (CORS), script tải qua proxy riêng trên shop trước (ontopdz.shop/api/subtitle-proxy — tải hộ bằng server, không giới hạn lượt), rớt thì mới đua các đường công cộng: r.jina.ai (trang HTML), api.cors.lol / allorigins / codetabs (file .srt) — đường nào trả về nội dung đúng trước thì lấy ngay (thường 2–3 giây), trang báo lỗi bị loại. Nếu tất cả đều bận, bảng báo rõ lý do từng đường, đợi 1 phút rồi bấm Tìm lại.
+Vì subtitlecat.com chặn đọc từ web khác (CORS) và nhiều trang xem phim chặn luôn kết nối ra ngoài bằng CSP, script tải qua shop ontopdz.shop bằng 3 đường đua nhau: fetch thẳng proxy riêng (/api/subtitle-proxy — tải hộ bằng server, không giới hạn lượt), iframe cầu nối (/subtitle-bridge — qua được CSP connect-src), thẻ script JSONP (qua được cả frame-src). Cả ba rớt mới đua các đường công cộng: r.jina.ai (trang HTML), api.cors.lol / allorigins / codetabs (file .srt) — đường nào trả về nội dung đúng trước thì lấy ngay (thường 2–3 giây), trang báo lỗi bị loại. Nếu tất cả đều bận, bảng báo rõ lý do từng đường kèm CSP của trang, đợi 1 phút rồi bấm Tìm lại.
 
 ## Chặn quảng cáo nhảy trang
 
@@ -45,6 +45,16 @@ Mặc định **BẬT** (tick "Chặn quảng cáo nhảy trang" trong bảng):
 - Hỏi trước khi trang tự nhảy đi (trình duyệt hiện bảng "Rời khỏi trang?").
 
 Nút "Mở tab player" vẫn mở được bình thường. Muốn duyệt web bình thường thì bỏ tick.
+
+## Redirect Blocker — chặn chuyển hướng siêu cấp (script riêng)
+
+Script riêng `redirect-blocker.js`: dán 1 dòng vào console là trang bị "đóng đinh", mọi cố gắng chuyển hướng từ trong trang đều bị chặn và ghi log (console + đếm số lần chặn trên huy hiệu góc trái dưới, bấm huy hiệu để BẬT/TẮT):
+
+```js
+fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/redirect-blocker.js').then(r => r.text()).then(t => eval(t))
+```
+
+Chặn được: `location.href/assign/replace/reload`, bấm link (kể cả middle-click), submit form + `form.submit()`, `window.open`, `<meta refresh>`, `history.pushState/back/forward/go`, service worker chuyển hướng ngầm, và lớp cuối `beforeunload` hỏi "Ở lại?" nếu còn đường lọt. Nhảy neo `#mục` trong trang và tải file vẫn cho qua. Giới hạn thật của trình duyệt: redirect HTTP từ server ngay khi tải trang lần đầu và người dùng tự gõ địa chỉ thì script trong trang không chặn được.
 
 ## Chọn video bằng cách bấm vào nó
 
