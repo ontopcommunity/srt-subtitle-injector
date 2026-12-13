@@ -1,5 +1,5 @@
 /* ============================================================================
- * SRT Subtitle Injector v1.2 — chèn phụ đề .srt vào video đang phát
+ * SRT Subtitle Injector v1.3 — chèn phụ đề .srt vào video đang phát
  * ----------------------------------------------------------------------------
  * CÁCH DÙNG (dán 1 dòng vào console của DevTools):
  *   fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/subtitle-injector.js')
@@ -19,11 +19,18 @@
  *      kể cả bấm sang mốc thời gian khác trong video.
  *
  * SIÊU TỐI ƯU (bật mặc định, tắt được trong bảng):
- *   - Không vòng lặp, không setInterval, không quét liên tục — chỉ chạy khi
- *     video phát sự kiện. Chỉ ghi DOM khi câu phụ đề thật sự đổi.
- *   - Tạm dừng các video khác trên trang (chỉ giữ video đang xem).
- *   - Đóng băng hiệu ứng animation/transition của trang (video không ảnh hưởng).
+ *   - Hẹn giờ đúng mốc đổi câu tiếp theo: giữa 2 câu CPU nghỉ hoàn toàn —
+ *     không vòng lặp, không interval quét, không rAF. Tìm câu bằng binary
+ *     search, chỉ ghi DOM khi câu thật sự đổi, lớp phủ có contain + lớp vẽ
+ *     riêng nên đổi câu không vẽ lại trang/video.
+ *   - Tạm dừng mọi video/audio khác trên trang (chỉ giữ video đang xem),
+ *     đóng băng animation của trang (banner/quảng cáo nhấp nháy).
+ *   - Parse .srt và bóc trang SubtitleCat bằng regex nhẹ (không DOMParser
+ *     cả trang 500KB), lưu file/cài đặt lúc trình duyệt rảnh + debounce.
  *   - Dòng trạng thái chỉ cập nhật tối đa 1 lần/giây.
+ *   - Phụ đề tự hồi phục: player gỡ lớp phủ/thay thẻ video thì gắn lại
+ *     ngay; chạy lại lệnh hay tải lại trang lúc đang chạy dở thì tự nối
+ *     tiếp đúng chỗ cũ (kể cả đồng hồ khung player), không mất phụ đề.
  *
  * VIDEO NẰM TRONG IFRAME (player nhúng kiểu <div id="player-wrapper"><iframe ...>):
  *   Trang chính không đọc được giờ phát của video trong iframe khác origin,
@@ -104,6 +111,21 @@
   const STORE_KEY = 'srtInjectorSettings';
   const FILE_KEY = 'srtInjectorFile';       // { name, text, savedAt }
   const FILE_MAX = 4000000;                // ~4MB, chừa chỗ cho localStorage (~5MB)
+  const RESUME_KEY = 'srtInjectorResume';  // sessionStorage: đang chạy dở thì chạy lại lệnh/tải lại trang là phụ đề tự nối tiếp, không mất
+  function saveResume() {
+    try {
+      sessionStorage.setItem(RESUME_KEY, JSON.stringify({
+        iframeMode, clock: getTime(), at: Date.now(),
+      }));
+    } catch (_) { /* kệ */ }
+  }
+  function clearResume() {
+    try { sessionStorage.removeItem(RESUME_KEY); } catch (_) { /* kệ */ }
+  }
+  function loadResume() {
+    try { return JSON.parse(sessionStorage.getItem(RESUME_KEY) || 'null'); }
+    catch (_) { return null; }
+  }
   const DEFAULTS = {
     fontSize: 24,        // px
     bottomPct: 8,        // vị trí phụ đề tính từ đáy video (% chiều cao video)
@@ -127,8 +149,14 @@
     const saved = JSON.parse(localStorage.getItem(STORE_KEY) || 'null');
     if (saved && typeof saved === 'object') settings = { ...DEFAULTS, ...saved };
   } catch (e) { /* kệ, dùng mặc định */ }
+  // Lưu cài đặt có debounce: kéo slider bắn oninput liên tục, ghi
+  // localStorage mỗi nhịp sẽ giật trang — gom lại ghi 1 lần sau 250ms.
+  let saveSettingsTimer = 0;
   function saveSettings() {
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(settings)); } catch (e) { /* kệ */ }
+    clearTimeout(saveSettingsTimer);
+    saveSettingsTimer = setTimeout(() => {
+      try { localStorage.setItem(STORE_KEY, JSON.stringify(settings)); } catch (e) { /* kệ */ }
+    }, 250);
   }
 
   /* ---------- Parse file .srt / .vtt ---------- */
@@ -153,22 +181,20 @@
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
 
-  // Trả về mảng [{ start, end, html }] đã sắp xếp theo thời gian
+  // Trả về mảng [{ start, end, html }] đã sắp xếp theo thời gian.
+  // Parse bằng 1 regex quét thẳng (không split/map/filter tạo rác bộ nhớ):
+  // file 500KB / vài nghìn câu parse trong vài ms, không khựng trang.
   function parseSRT(text) {
     const cues = [];
     const norm = text.replace(/^\uFEFF/, '')              // bỏ BOM
       .replace(/\r\n?/g, '\n')
       .replace(/^WEBVTT[^\n]*\n(?:\n)?/i, '');             // bỏ header nếu là .vtt
-    for (const block of norm.split(/\n\s*\n/)) {
-      const lines = block.split('\n').map(l => l.trim()).filter(Boolean);
-      if (lines.length < 2) continue;
-      let i = 0;
-      if (/^\d+$/.test(lines[0])) i = 1;                  // bỏ dòng số thứ tự
-      const tm = lines[i] && lines[i].match(/^(.+?)\s*-->\s*(.+)$/);
-      if (!tm) continue;
-      const start = parseTime(tm[1]), end = parseTime(tm[2]);
+    const re = /((?:\d+:)?\d{1,2}:\d{2}[,.]\d{1,3})\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[,.]\d{1,3})[^\n]*\n([\s\S]*?)(?=\n[ \t]*\n|\s*$)/g;
+    let m;
+    while ((m = re.exec(norm)) !== null) {
+      const start = parseTime(m[1]), end = parseTime(m[2]);
       if (start === null || end === null || end <= start) continue;
-      const html = lines.slice(i + 1).map(cleanText).join('<br>');
+      const html = m[3].split('\n').map(l => l.trim()).filter(Boolean).map(cleanText).join('<br>');
       if (html) cues.push({ start, end, html });
     }
     cues.sort((a, b) => a.start - b.start);
@@ -273,10 +299,12 @@
   Object.assign(overlay.style, {
     position: 'absolute', inset: '0', width: '100%', height: '100%',
     pointerEvents: 'none', zIndex: '2147483647', overflow: 'hidden',
+    contain: 'layout style paint',   // vẽ phụ đề không kéo theo layout/vẽ lại cả trang
   });
 
   const subEl = document.createElement('div');
   subEl.id = 'srt-injector-text';
+  subEl.style.display = 'none';
   overlay.appendChild(subEl);
 
   function applySubStyle() {
@@ -293,10 +321,15 @@
       background: settings.bgAlpha > 0 ? `rgba(0,0,0,${settings.bgAlpha})` : 'transparent',
       padding: settings.bgAlpha > 0 ? '2px 10px' : '0',
       borderRadius: '6px',
-      textShadow: '0 1px 2px #000, 0 0 8px rgba(0,0,0,.9)',
+      // 1 lớp bóng duy nhất: nhiều lớp text-shadow là thứ vẽ lại đắt nhất
+      // mỗi lần đổi câu; nền đen mờ đã đủ tách chữ khỏi video.
+      textShadow: '0 1px 2px rgba(0,0,0,.9)',
       whiteSpace: 'pre-wrap',
       wordBreak: 'break-word',
-      display: 'none',
+      contain: 'content',
+      transform: 'translateZ(0)',   // lớp vẽ riêng, đổi câu không vẽ lại video/trang
+      // KHÔNG ép display ở đây: chỉnh cài đặt lúc đang chạy mà ẩn mất
+      // phụ đề là lỗi cũ — hiện/ẩn do updateSub quyết định duy nhất.
     });
   }
   applySubStyle();
@@ -320,18 +353,34 @@
     }
   }
 
-  /* ---------- Đồng bộ phụ đề — CHỈ chạy khi video phát sự kiện ---------- */
+  /* ---------- Đồng bộ phụ đề — hẹn giờ đúng mốc đổi câu, không quét vòng ---------- */
+  // Tìm câu tại giờ t bằng binary search (file vài nghìn câu vẫn O(log n),
+  // tua xa hay ở khoảng trống giữa 2 câu đều không quét tuyến tính).
+  function cueIndexAt(t) {
+    let lo = 0, hi = cues.length - 1, ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (cues[mid].start <= t) { ans = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    return ans;
+  }
   function currentCue(t) {
     if (!cues.length) return -1;
     if (lastIdx >= 0 && lastIdx < cues.length) {
       const c = cues[lastIdx];
-      if (t >= c.start && t < c.end) return lastIdx;   // vẫn đang ở cue cũ
+      if (t >= c.start && t < c.end) return lastIdx;   // vẫn đang ở câu cũ
     }
-    if (lastIdx >= 0 && t < cues[lastIdx].start) lastIdx = -1;  // tua ngược -> tìm lại
-    let i = Math.max(lastIdx, -1);
-    while (i + 1 < cues.length && cues[i + 1].start <= t) i++;
+    const i = cueIndexAt(t);
     if (i >= 0 && t < cues[i].end) return i;
     return -1;
+  }
+  // Mốc giờ tiếp theo phụ đề sẽ đổi (cuối câu hiện tại hoặc đầu câu kế).
+  function nextCueBoundary(t) {
+    const i = cueIndexAt(t);
+    if (i >= 0 && t < cues[i].end) return cues[i].end;
+    const next = cues[i + 1];
+    return next ? next.start : Infinity;
   }
 
   // Giờ phát hiện tại: video trực tiếp thì lấy giờ thật của video;
@@ -398,26 +447,53 @@
   }
   function attachIframeOverlay(frameEl) { lastFrameRect = ''; return positionIframeOverlay(frameEl); }
 
+  // Hẹn giờ đúng mốc đổi câu tiếp theo: giữa 2 mốc, CPU nghỉ hoàn toàn —
+  // không interval quét, không rAF. timeupdate của video chỉ là lưới an
+  // toàn (tua/đổi tốc độ/pause đều hẹn lại qua sự kiện riêng).
+  let cueTimer = 0;
+  let lastHtml = '';
+  function scheduleCueTimer(t) {
+    clearTimeout(cueTimer);
+    if (destroyed || !running || !cues.length || !settings.show) return;
+    if (video && video.paused) return;   // pause thì playing sẽ hẹn lại
+    const boundary = nextCueBoundary(t);
+    if (!isFinite(boundary)) return;
+    const rate = video ? (video.playbackRate || 1) : 1;
+    const delay = Math.min(5000, Math.max(30, ((boundary - t) / rate) * 1000 + 10));
+    cueTimer = setTimeout(updateSub, delay);
+  }
   // Chỉ ghi DOM khi câu phụ đề thật sự đổi — tua đến đâu bay đến đó ngay.
+  // Tự hồi phục: trang/player gỡ mất lớp phủ hay thay thẻ video thì gắn
+  // lại ngay, phụ đề không bao giờ "mất tích" giữa chừng.
   function updateSub() {
     if (destroyed || !running || (!video && !iframeMode)) return;
+    if (video && !video.isConnected) {
+      const v = pickVideo(findVideos());
+      if (v && v !== video) setVideo(v);
+    }
+    if (video && !overlay.isConnected) attachOverlay();
+    if (iframeMode && pickedIframe && !overlay.isConnected) attachIframeOverlay(pickedIframe);
     if (!cues.length || !settings.show) {
       if (subEl.style.display !== 'none') subEl.style.display = 'none';
+      lastHtml = '';
       updateStatus();
       return;
     }
     const t = getTime() + settings.offsetSec;
     const idx = currentCue(t);
-    if (idx !== lastIdx) {
-      lastIdx = idx;
-      if (idx >= 0) {
-        subEl.innerHTML = cues[idx].html;
-        subEl.style.display = 'block';
+    if (idx >= 0) {
+      const html = cues[idx].html;
+      if (idx !== lastIdx || html !== lastHtml) {
+        subEl.innerHTML = html;
+        lastHtml = html;
       }
+      if (subEl.style.display !== 'block') subEl.style.display = 'block';
+    } else {
+      if (subEl.style.display !== 'none') subEl.style.display = 'none';
+      lastHtml = '';
     }
-    // Không có câu nào ở giờ này thì phải ẩn chữ cũ đi (kể cả khi lastIdx
-    // vừa bị đặt lại -1 trước đó, lúc đó nhánh trên không ghi DOM).
-    if (idx === -1 && subEl.style.display !== 'none') subEl.style.display = 'none';
+    lastIdx = idx;
+    scheduleCueTimer(t);
     updateStatus();
   }
 
@@ -426,28 +502,39 @@
   function onSeeking() { updateSub(); }    // bấm sang mốc khác -> đổi phụ đề ngay
   function onSeeked() { updateSub(); }
   function onPlaying() { updateSub(); }
+  function onPause() { clearTimeout(cueTimer); updateSub(); }
+  function onRateChange() { updateSub(); }
   function attachVideoListeners(v) {
     v.addEventListener('timeupdate', onTimeUpdate);
     v.addEventListener('seeking', onSeeking);
     v.addEventListener('seeked', onSeeked);
     v.addEventListener('playing', onPlaying);
+    v.addEventListener('pause', onPause);
+    v.addEventListener('ratechange', onRateChange);
   }
   function detachVideoListeners(v) {
     v.removeEventListener('timeupdate', onTimeUpdate);
     v.removeEventListener('seeking', onSeeking);
     v.removeEventListener('seeked', onSeeked);
     v.removeEventListener('playing', onPlaying);
+    v.removeEventListener('pause', onPause);
+    v.removeEventListener('ratechange', onRateChange);
   }
 
   /* ---------- Siêu tối ưu: cắt mọi thứ trừ video đang phát ---------- */
+  // Đóng băng animation của trang (quảng cáo/banner nhấp nháy là nguồn
+  // vẽ lại liên tục gây lag nhất) bằng animation-play-state: paused —
+  // rẻ hơn hẳn việc ép duration/iteration (cái đó bắt trình duyệt tính
+  // lại style toàn trang và làm giao diện nhảy). Transition giữ nguyên
+  // để bấm nút/menu của trang vẫn mượt bình thường.
   const TURBO_CSS = [
     '.srt-turbo, .srt-turbo * {',
-    '  animation-duration: .01s !important;',
-    '  animation-delay: 0s !important;',
-    '  animation-iteration-count: 1 !important;',
-    '  transition-duration: .01s !important;',
-    '  transition-delay: 0s !important;',
+    '  animation-play-state: paused !important;',
     '  scroll-behavior: auto !important;',
+    '}',
+    '#srt-injector-panel, #srt-injector-panel *,',
+    '#srt-injector-overlay, #srt-injector-overlay * {',
+    '  animation-play-state: running !important;',
     '}',
   ].join('\n');
 
@@ -461,8 +548,9 @@
         document.head.appendChild(turboStyleEl);
       }
       root.classList.add('srt-turbo');
-      // Tạm dừng mọi video khác trên trang, chỉ giữ video đang xem.
-      findVideos().forEach(v => {
+      // Tạm dừng mọi video/audio khác trên trang, chỉ giữ video đang xem
+      // (video quảng cáo chạy nền là nguồn ngốn CPU/GPU âm thầm nhất).
+      document.querySelectorAll('video, audio').forEach(v => {
         if (v !== video && !v.paused) { try { v.pause(); } catch (e) { /* kệ */ } }
       });
     } else {
@@ -731,8 +819,19 @@
       throw e;
     }
   }
-  let bridgeFrame = null, bridgeReady = null, bridgeSeq = 0;
+  let bridgeFrame = null, bridgeReady = null, bridgeSeq = 0, bridgeIdleTimer = 0;
   const bridgeWaiters = new Map();
+  // Cầu nối xong việc thì tự gỡ iframe sau 60 giây rảnh — không để trang
+  // shop chạy nền trong trang xem phim gây tốn RAM/CPU.
+  function scheduleBridgeCleanup() {
+    clearTimeout(bridgeIdleTimer);
+    bridgeIdleTimer = setTimeout(() => {
+      if (bridgeWaiters.size) { scheduleBridgeCleanup(); return; }
+      if (bridgeFrame) bridgeFrame.remove();
+      bridgeFrame = null;
+      bridgeReady = null;
+    }, 60000);
+  }
   window.addEventListener('message', (e) => {
     if (e.origin !== PROXY_BASE || !e.data) return;
     if (e.data.type === 'srt-bridge-result' && bridgeWaiters.has(e.data.id)) {
@@ -784,8 +883,10 @@
         frame.contentWindow.postMessage(
           { type: 'srt-bridge-fetch', id, url: rawUrl }, PROXY_BASE);
       });
+      scheduleBridgeCleanup();
       return text;
     } catch (e) {
+      scheduleBridgeCleanup();
       fails.push('shop-bridge: ' + (e && e.message ? e.message : 'lỗi'));
       throw e;
     }
@@ -880,10 +981,35 @@
       return null;
     }
   }
-  // Trang tìm kiếm: bảng table.sub-table, mỗi hàng 1 link subs/*.html
+  // Giải mã entity HTML cơ bản cho text bóc bằng regex.
+  function decodeEntities(t) {
+    return String(t || '')
+      .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#0?39;/g, "'")
+      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(+n));
+  }
+  function stripTags(t) {
+    return decodeEntities(String(t || '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+  }
+  // Trang tìm kiếm: bảng table.sub-table, mỗi hàng 1 link subs/*.html.
+  // Bóc bằng regex trên chuỗi (trang chi tiết nặng ~500KB, DOMParser cả
+  // trang làm khựng máy yếu); regex không ra mới fallback DOMParser.
   function parseCatSearch(html) {
-    const doc = new DOMParser().parseFromString(html, 'text/html');
     const out = [];
+    for (const chunk of html.split(/<tr[\s>]/i).slice(1)) {
+      const m = chunk.match(/<a\s+[^>]*href="([^"]*subs\/[^"]+\.html)"[^>]*>([\s\S]*?)<\/a>/i);
+      if (!m) continue;
+      const title = stripTags(m[2]);
+      if (!title) continue;
+      let url;
+      try { url = new URL(decodeEntities(m[1]), 'https://www.subtitlecat.com/').href; } catch (_) { continue; }
+      const meta = [...chunk.matchAll(/sub-table__metric-value">([\s\S]*?)<\/span>/gi)]
+        .map(x => stripTags(x[1])).filter(Boolean).join(' · ');
+      out.push({ title, url, meta });
+      if (out.length >= 30) break;
+    }
+    if (out.length) return out;
+    const doc = new DOMParser().parseFromString(html, 'text/html');
     doc.querySelectorAll('table.sub-table tbody tr').forEach(tr => {
       const a = tr.querySelector('a[href*="subs/"]');
       if (!a) return;
@@ -899,10 +1025,33 @@
     });
     return out.slice(0, 30);
   }
-  // Trang chi tiết: mỗi .sub-single là 1 ngôn ngữ (cờ + tên + nút Download .srt)
+  // Trang chi tiết: mỗi .sub-single là 1 ngôn ngữ (cờ + tên + nút Download .srt).
+  // Regex trước (nhẹ), DOMParser chỉ là lưới dự phòng khi web đổi cấu trúc.
   function parseCatDetail(html) {
-    const doc = new DOMParser().parseFromString(html, 'text/html');
     const out = [];
+    for (const rawChunk of html.split('class="sub-single"').slice(1)) {
+      const chunk = rawChunk.slice(0, 4000);
+      const link = chunk.match(/href="([^"]+\.srt)"/i);
+      if (!link) continue;   // chỉ lấy mục có file tải được, bỏ nút Translate
+      const flag = chunk.match(/alt="([^"]+)"\s+class="flag"/i)
+        || chunk.match(/class="flag"[^>]*alt="([^"]+)"/i);
+      const code = flag ? flag[1].trim().toLowerCase() : '';
+      let name = '';
+      for (const sm of chunk.matchAll(/<span>([^<]+)<\/span>/gi)) {
+        const t = stripTags(sm[1]);
+        if (t && !/^(download|translate)$/i.test(t)) { name = t; break; }
+      }
+      let url;
+      try { url = new URL(decodeEntities(link[1]), 'https://www.subtitlecat.com/').href; } catch (_) { continue; }
+      out.push({ code, name: name || code, url });
+    }
+    if (out.length) {
+      const rank0 = x => (x.code === 'vi' || /viet/i.test(x.name) ? 0
+        : (x.code === 'en' || /english/i.test(x.name) ? 1 : 2));
+      out.sort((a, b) => rank0(a) - rank0(b) || a.name.localeCompare(b.name));
+      return out;
+    }
+    const doc = new DOMParser().parseFromString(html, 'text/html');
     doc.querySelectorAll('.sub-single').forEach(el => {
       const link = el.querySelector('a.green-link[href$=".srt"], a[href$=".srt"]');
       if (!link) return;   // chỉ lấy mục có file tải được, bỏ nút Translate
@@ -996,7 +1145,7 @@
     zIndex: '2147483647', background: 'rgba(17,17,22,.94)', color: '#eee',
     fontFamily: 'Arial, Helvetica, sans-serif', fontSize: '13px',
     border: '1px solid #333', borderRadius: '10px', boxShadow: '0 8px 30px rgba(0,0,0,.5)',
-    userSelect: 'none',
+    userSelect: 'none', contain: 'layout style paint', transform: 'translateZ(0)',
   });
 
   const row = (label, inner) => {
@@ -1052,13 +1201,20 @@
     if (e.target === minBtn || e.target === closeBtn) return;
     drag = { x: e.clientX - panel.getBoundingClientRect().left, y: e.clientY - panel.getBoundingClientRect().top };
   });
+  let dragRaf = 0, dragPos = null;
   document.addEventListener('mousemove', e => {
     if (!drag) return;
-    panel.style.left = Math.max(0, e.clientX - drag.x) + 'px';
-    panel.style.top = Math.max(0, e.clientY - drag.y) + 'px';
-    panel.style.right = 'auto';
-  });
-  document.addEventListener('mouseup', () => (drag = null));
+    dragPos = { x: e.clientX - drag.x, y: e.clientY - drag.y };
+    if (dragRaf) return;
+    dragRaf = requestAnimationFrame(() => {
+      dragRaf = 0;
+      if (!drag || !dragPos) return;
+      panel.style.left = Math.max(0, dragPos.x) + 'px';
+      panel.style.top = Math.max(0, dragPos.y) + 'px';
+      panel.style.right = 'auto';
+    });
+  }, { passive: true });
+  document.addEventListener('mouseup', () => (drag = null), { passive: true });
 
   minBtn.onclick = () => (body.style.display = body.style.display === 'none' ? '' : 'none');
 
@@ -1105,10 +1261,15 @@
   syncRow.append(document.createTextNode('Đồng hồ:'), syncTime,
     mkNudge('−5s', -5), mkNudge('−1s', -1), mkNudge('+1s', 1), mkNudge('+5s', 5), syncReset);
   body.appendChild(syncRow);
+  let lastSyncStr = '';
   function updateSyncRow() {
     const show = iframeMode && running;
-    syncRow.style.display = show ? 'flex' : 'none';
-    if (show) syncTime.textContent = fmtTime(getTime());
+    const disp = show ? 'flex' : 'none';
+    if (syncRow.style.display !== disp) syncRow.style.display = disp;
+    if (show) {
+      const str = fmtTime(getTime());
+      if (str !== lastSyncStr) { lastSyncStr = str; syncTime.textContent = str; }
+    }
   }
 
   // Hàng nút: "Thay player" (thế iframe bằng video gốc, khớp 100%) +
@@ -1441,9 +1602,15 @@
       if (text.length > FILE_MAX) {
         setStatus(`Đã tải "${name}" — ${cues.length} câu (file quá lớn nên không lưu sẵn được, vẫn chạy lần này).`);
       } else {
-        try {
-          localStorage.setItem(FILE_KEY, JSON.stringify({ name, text, savedAt: Date.now() }));
-        } catch (e) { /* đầy bộ nhớ -> vẫn chạy, chỉ không lưu được */ }
+        // Ghi file vài trăm KB vào localStorage là việc đồng bộ, để lúc
+        // trình duyệt rảnh mới ghi — phụ đề hiện ngay, trang không khựng.
+        const saveFile = () => {
+          try {
+            localStorage.setItem(FILE_KEY, JSON.stringify({ name, text, savedAt: Date.now() }));
+          } catch (e) { /* đầy bộ nhớ -> vẫn chạy, chỉ không lưu được */ }
+        };
+        if (window.requestIdleCallback) requestIdleCallback(saveFile, { timeout: 2000 });
+        else setTimeout(saveFile, 0);
         setStatus(`Đã tải + lưu sẵn "${name}" — ${cues.length} câu.`);
       }
     } else {
@@ -1513,15 +1680,20 @@
       clockStart(clockFrozen !== null ? clockFrozen : 0);   // dừng rồi chạy lại thì tiếp tục từ chỗ cũ
       attachIframeOverlay(pickedIframe);
       clearInterval(clockTimer);
+      // Nhịp 1 giây chỉ để: canh lại vị trí khung (nếu trang tự đổi layout),
+      // cập nhật đồng hồ hiển thị + lưu mốc nối tiếp. Đổi câu phụ đề đã có
+      // hẹn giờ đúng mốc riêng (scheduleCueTimer) nên không cần quét nhanh.
       clockTimer = setInterval(() => {
         if (!running || !iframeMode || destroyed) return;
         positionIframeOverlay(pickedIframe);
-        updateSub();
         updateSyncRow();
-      }, 250);   // chỉ chế độ khung player mới cần nhịp (không có sự kiện video)
-      window.addEventListener('resize', onFrameResize);
+        saveResume();
+      }, 1000);
+      window.addEventListener('resize', onFrameResize, { passive: true });
+      window.addEventListener('scroll', onFrameResize, { passive: true });
     }
     if (settings.turbo) applyTurbo(true);
+    saveResume();
     updateSub();   // hiện đúng câu tại thời điểm hiện tại ngay
     setStatus(iframeMode
       ? 'Đang chạy — phụ đề nằm trên khung player, theo đồng hồ. Bấm Bắt đầu cùng lúc bấm play; lệch thì chỉnh ±1s/±5s bên dưới.'
@@ -1531,11 +1703,14 @@
   }
   function onFrameResize() { if (running && iframeMode) positionIframeOverlay(pickedIframe); }
 
-  function stopRunning() {
+  function stopRunning(clearResumeFlag) {
     clearTimeout(scanTimer);
+    clearTimeout(cueTimer);
     clearInterval(clockTimer);
     clockTimer = null;
+    if (clearResumeFlag) clearResume();
     window.removeEventListener('resize', onFrameResize);
+    window.removeEventListener('scroll', onFrameResize);
     if (iframeMode) clockFreeze();   // đứng yên ở giờ hiện tại, chạy lại thì tiếp tục
     iframeMode = false;
     running = false;
@@ -1743,7 +1918,7 @@
   // popup nếu mở ngoài cử chỉ). Gọi tự động (tải xong phụ đề, chạy lại lệnh)
   // thì đi đường quét bình thường, không tự mở tab.
   function requestStart(fromUserGesture) {
-    if (running) { stopRunning(); return; }
+    if (running) { stopRunning(true); return; }
     if (scanning) return;
     if (!cues.length) {
       setStatus('Chưa có phụ đề — chọn file .srt hoặc tìm trên SubtitleCat bên dưới.');
@@ -1772,12 +1947,19 @@
   toggleBtn.onclick = () => requestStart(true);
 
   /* ---------- Gỡ bỏ sạch ---------- */
-  function destroy() {
+  function destroy(userClose) {
     destroyed = true;
     clearTimeout(scanTimer);
+    clearTimeout(cueTimer);
+    // Chạy lại lệnh (không phải bấm ✕): lưu mốc đang chạy để bản mới tự
+    // nối tiếp phụ đề ngay, kể cả chế độ đồng hồ trên khung player.
+    if (userClose) clearResume();
+    else if (running) saveResume();
     if (replacedIframe) restorePlayer();   // trả lại player gốc trước khi gỡ tool
     stopRunning();
     hideJumpPopup();
+    clearTimeout(bridgeIdleTimer);
+    if (bridgeFrame) { bridgeFrame.remove(); bridgeFrame = null; bridgeReady = null; }
     exitPickMode();
     applyAdBlock(false);
     document.removeEventListener('fullscreenchange', onFs);
@@ -1791,7 +1973,7 @@
       delete window.__srtInjector;
     }
   }
-  closeBtn.onclick = destroy;
+  closeBtn.onclick = () => destroy(true);
 
   function onFs() { if (running) attachOverlay(); }   // chỉ gắn lại khi đang chạy
   document.addEventListener('fullscreenchange', onFs);
@@ -1827,9 +2009,16 @@
   document.addEventListener('keydown', onKey);   // Esc hủy chọn video
   updateStatus(true);
   // Tự động khi chạy lệnh: có file lưu sẵn thì chạy phụ đề luôn.
+  // Đang chạy dở mà chạy lại lệnh/tải lại trang: nối tiếp đúng chỗ cũ
+  // (kể cả đồng hồ khung player, cộng thêm thời gian đã trôi qua).
   if (cues.length) {
+    const resume = loadResume();
     if (video) startRunning();
-    else requestStart(false);
+    else if (pickedIframe && resume && resume.iframeMode) {
+      const elapsed = Math.max(0, (Date.now() - (resume.at || Date.now())) / 1000);
+      clockFrozen = Math.max(0, (resume.clock || 0) + elapsed);
+      startRunning();
+    } else requestStart(false);
   }
   console.log('%c[SRT Injector] đã sẵn sàng. Chọn file .srt (chỉ cần 1 lần, sẽ lưu sẵn) rồi bấm Bắt đầu.',
     'color:#0ea5a4;font-weight:bold;');

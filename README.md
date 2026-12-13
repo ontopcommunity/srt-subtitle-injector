@@ -79,10 +79,11 @@ Lưu ý: file `.srt` lưu theo host của player — chọn 1 lần cho mỗi ho
 
 ## Siêu tối ưu (bật mặc định, tắt được trong bảng)
 
-- **Không vòng lặp, không quét liên tục:** phụ đề đồng bộ theo sự kiện của video (`timeupdate` / `seeking` / `seeked`) — không dùng `requestAnimationFrame`, không `setInterval`. Tua đến đâu phụ đề bay đến đó ngay lập tức, kể cả bấm sang mốc thời gian khác trong video.
-- **Chỉ ghi DOM khi câu phụ đề thật sự đổi.** Dòng trạng thái cập nhật tối đa 1 lần/giây.
-- **Tạm dừng các video khác trên trang**, chỉ giữ video đang xem.
-- **Đóng băng hiệu ứng animation/transition của trang** (video không bị ảnh hưởng).
+- **Hẹn giờ đúng mốc đổi câu:** giữa 2 câu phụ đề CPU nghỉ hoàn toàn — không vòng lặp, không interval quét, không `requestAnimationFrame`. Tìm câu bằng binary search, chỉ ghi DOM khi câu thật sự đổi, lớp phụ đề có lớp vẽ riêng (`contain` + `translateZ(0)`) nên đổi câu không vẽ lại trang/video. Tua đến đâu phụ đề bay đến đó ngay lập tức.
+- **Tạm dừng mọi video/audio khác trên trang**, chỉ giữ video đang xem; **đóng băng animation của trang** (banner/quảng cáo nhấp nháy là nguồn lag chính).
+- **Parse nhẹ:** file `.srt` vài nghìn câu parse trong vài ms; trang SubtitleCat bóc bằng regex thay vì DOMParser cả trang ~500KB; lưu file/cài đặt lúc trình duyệt rảnh.
+- **Phụ đề tự hồi phục:** player gỡ lớp phủ/thay thẻ video thì tự gắn lại; chạy lại lệnh hay tải lại trang lúc đang chạy dở thì tự nối tiếp đúng chỗ cũ, không mất phụ đề.
+- Dòng trạng thái cập nhật tối đa 1 lần/giây.
 
 ## Chỉnh được gì trong bảng điều khiển
 
