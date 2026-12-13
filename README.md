@@ -5,7 +5,7 @@ Chèn file phụ đề `.srt` (hoặc `.vtt`) vào video đang phát trên bất
 ## Chạy nhanh (1 dòng, dán vào console)
 
 ```js
-fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/subtitle-injector.js').then(r => r.text()).then(t => eval(t))
+fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/subtitle-injector.js?v='+Date.now(),{cache:'no-store'}).then(r => r.text()).then(t => eval(t))
 ```
 
 > Vì file raw trên GitHub trả về dạng `text/plain` nên không nhúng bằng thẻ `<script src>` được — phải tải về rồi `eval` như trên. Chạy lại lệnh bất cứ lúc nào để reset sạch (bản cũ tự gỡ trước khi chạy mới).
@@ -51,7 +51,7 @@ Nút "Mở tab player" vẫn mở được bình thường. Muốn duyệt web b
 Script riêng `redirect-blocker.js`: dán 1 dòng vào console là trang bị "đóng đinh", mọi cố gắng chuyển hướng từ trong trang đều bị chặn và ghi log (console + đếm số lần chặn trên huy hiệu góc trái dưới, bấm huy hiệu để BẬT/TẮT):
 
 ```js
-fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/redirect-blocker.js').then(r => r.text()).then(t => eval(t))
+fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/redirect-blocker.js?v='+Date.now(),{cache:'no-store'}).then(r => r.text()).then(t => eval(t))
 ```
 
 Chặn được: `location.href/assign/replace/reload`, bấm link (kể cả middle-click), submit form + `form.submit()`, `window.open`, `<meta refresh>`, `history.pushState/back/forward/go`, service worker chuyển hướng ngầm, và lớp cuối `beforeunload` hỏi "Ở lại?" nếu còn đường lọt. Nhảy neo `#mục` trong trang và tải file vẫn cho qua. Giới hạn thật của trình duyệt: redirect HTTP từ server ngay khi tải trang lần đầu và người dùng tự gõ địa chỉ thì script trong trang không chặn được.

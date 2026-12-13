@@ -1,8 +1,8 @@
 /* ============================================================================
- * SRT Subtitle Injector v1.3 — chèn phụ đề .srt vào video đang phát
+ * SRT Subtitle Injector v1.3.1 — chèn phụ đề .srt vào video đang phát
  * ----------------------------------------------------------------------------
  * CÁCH DÙNG (dán 1 dòng vào console của DevTools):
- *   fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/subtitle-injector.js')
+ *   fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/subtitle-injector.js?v='+Date.now(),{cache:'no-store'})
  *     .then(r => r.text()).then(t => eval(t))
  *
  * LUỒNG MỚI:
@@ -140,7 +140,7 @@
   };
 
   // Lệnh 1 dòng để chạy lại tool (dùng cho nút "Sao chép lệnh")
-  const LOADER = "fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/subtitle-injector.js').then(r=>r.text()).then(t=>eval(t))";
+  const LOADER = "fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/subtitle-injector.js?v='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>eval(t))";
   const IN_IFRAME = window.self !== window.top;   // đang chạy trong iframe hay trang chính
 
   /* ---------- Đọc / lưu cài đặt ---------- */
@@ -334,12 +334,58 @@
   }
   applySubStyle();
 
+  // Track phụ đề gốc: chỉ bật khi fullscreen chính thẻ <video> (lớp phủ
+  // DOM bị trình duyệt giấu trong fullscreen kiểu đó).
+  let nativeTrack = null, nativeTrackUrl = '';
+  function cueTimeVtt(sec) {
+    const h = String(Math.floor(sec / 3600)).padStart(2, '0');
+    const m = String(Math.floor(sec % 3600 / 60)).padStart(2, '0');
+    const s2 = (sec % 60).toFixed(3).padStart(6, '0');
+    return `${h}:${m}:${s2}`;
+  }
+  function ensureNativeTrack() {
+    if (!video || !cues.length) return null;
+    if (nativeTrack && nativeTrack.parentElement === video) return nativeTrack;
+    removeNativeTrack();
+    const vtt = 'WEBVTT\n\n' + cues.map(c =>
+      `${cueTimeVtt(c.start)} --> ${cueTimeVtt(c.end)}\n` +
+      c.html.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]*>/g, '')
+    ).join('\n\n');
+    nativeTrackUrl = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+    nativeTrack = document.createElement('track');
+    nativeTrack.kind = 'subtitles';
+    nativeTrack.label = 'SRT Injector';
+    nativeTrack.srclang = 'vi';
+    nativeTrack.src = nativeTrackUrl;
+    video.appendChild(nativeTrack);
+    if (nativeTrack.track) nativeTrack.track.mode = 'hidden';
+    return nativeTrack;
+  }
+  function removeNativeTrack() {
+    if (nativeTrack) { nativeTrack.remove(); nativeTrack = null; }
+    if (nativeTrackUrl) { URL.revokeObjectURL(nativeTrackUrl); nativeTrackUrl = ''; }
+  }
+  function syncNativeTrack() {
+    const fs = document.fullscreenElement;
+    const useNative = !!(running && video && fs === video && cues.length && settings.show);
+    if (useNative) {
+      const tr = ensureNativeTrack();
+      if (tr && tr.track) tr.track.mode = 'showing';
+      subEl.style.display = 'none';
+    } else if (nativeTrack && nativeTrack.track) {
+      nativeTrack.track.mode = 'hidden';
+    }
+  }
+
   // Gắn lớp phủ vào thẻ cha của video; nếu đang fullscreen thì gắn vào chính
   // phần tử fullscreen (để phụ đề không bị mất khi xem full màn hình).
   function attachOverlay() {
     if (!video || destroyed) return;
     const fs = document.fullscreenElement;
-    const host = (fs && fs.contains(video)) ? fs : video.parentElement;
+    // Fullscreen chính thẻ <video>: lớp phủ DOM không hiện được (video
+    // không vẽ phần tử con) — chuyển sang track phụ đề gốc của trình
+    // duyệt trong onFs. Ở đây chỉ gắn vào thẻ cha như thường.
+    const host = (fs && fs !== video && fs.contains(video)) ? fs : video.parentElement;
     if (!host) return;
     if (overlay.parentElement !== host) {
       if (parentEl && parentEl.contains(overlay)) parentEl.removeChild(overlay);
@@ -1180,7 +1226,7 @@
 
   const header = document.createElement('div');
   header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:9px 12px;cursor:move;border-bottom:1px solid #2a2a2a;font-weight:bold;';
-  header.innerHTML = '<span>🎬 Phụ đề SRT' + (IN_IFRAME ? ' — trong iframe' : '') + '</span>';
+  header.innerHTML = '<span>🎬 Phụ đề SRT v1.3.1' + (IN_IFRAME ? ' — trong iframe' : '') + '</span>';
   const headerBtns = document.createElement('span');
   const minBtn = document.createElement('button');
   minBtn.textContent = '—';
@@ -1572,6 +1618,7 @@
   function setStatus(s) { statusText = s; lastStatusStr = ''; updateStatus(true); }
   function updateStatus(force) {
     if (!statusEl.isConnected) return;
+    if (!force && body.style.display === 'none') return;   // bảng thu gọn thì khỏi vẽ lại mỗi giây
     const now = Date.now();
     if (!force && now - lastStatusWrite < 1000) return;   // throttle 1s
     const hasT = video || (running && iframeMode);
@@ -1618,7 +1665,8 @@
     }
     showSaved();
     updateStatus(true);
-    if (running) updateSub();   // đang chạy mà đổi file -> áp dụng ngay
+    removeNativeTrack();         // track gốc dựng lại theo file mới khi cần
+    if (running) { syncNativeTrack(); updateSub(); }   // đang chạy mà đổi file -> áp dụng ngay
     return true;
   }
   function loadFile(file) {
@@ -1661,10 +1709,32 @@
       showPlayerNotice(players);
       setStatus('Video nằm trong iframe — chọn khung trong dropdown rồi bấm Bắt đầu (phụ đề chạy trên khung theo đồng hồ).');
     } else {
-      setStatus('Không thấy video nào — mở video rồi bấm Bắt đầu lại.');
+      setStatus('Chưa thấy video — đang canh, video hiện ra là phụ đề tự bám luôn.');
+      watchForVideo();
     }
     scanning = false;
     updateToggleBtn();
+  }
+
+  // Video xuất hiện muộn (player SPA tải chậm): theo dõi DOM tối đa 60
+  // giây, thấy video là bám luôn — không bắt user bấm Bắt đầu lại.
+  let videoObserver = null, videoObserverTimer = 0;
+  function stopWatchForVideo() {
+    if (videoObserver) { videoObserver.disconnect(); videoObserver = null; }
+    clearTimeout(videoObserverTimer);
+  }
+  function watchForVideo() {
+    if (videoObserver || destroyed || !cues.length) return;
+    videoObserver = new MutationObserver(() => {
+      const v = pickVideo(findVideos());
+      if (v) {
+        stopWatchForVideo();
+        setVideo(v);
+        if (!running) startRunning();
+      }
+    });
+    videoObserver.observe(document.documentElement, { childList: true, subtree: true });
+    videoObserverTimer = setTimeout(stopWatchForVideo, 60000);
   }
 
   function startRunning() {
@@ -1704,6 +1774,7 @@
   function onFrameResize() { if (running && iframeMode) positionIframeOverlay(pickedIframe); }
 
   function stopRunning(clearResumeFlag) {
+    if (clearResumeFlag) stopWatchForVideo();
     clearTimeout(scanTimer);
     clearTimeout(cueTimer);
     clearInterval(clockTimer);
@@ -1958,6 +2029,8 @@
     if (replacedIframe) restorePlayer();   // trả lại player gốc trước khi gỡ tool
     stopRunning();
     hideJumpPopup();
+    removeNativeTrack();
+    stopWatchForVideo();
     clearTimeout(bridgeIdleTimer);
     if (bridgeFrame) { bridgeFrame.remove(); bridgeFrame = null; bridgeReady = null; }
     exitPickMode();
@@ -1975,7 +2048,12 @@
   }
   closeBtn.onclick = () => destroy(true);
 
-  function onFs() { if (running) attachOverlay(); }   // chỉ gắn lại khi đang chạy
+  function onFs() {
+    if (!running) return;
+    attachOverlay();
+    syncNativeTrack();
+    updateSub();
+  }
   document.addEventListener('fullscreenchange', onFs);
 
   window.__srtInjector = {
