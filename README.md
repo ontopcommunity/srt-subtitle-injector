@@ -2,7 +2,13 @@
 
 Chèn file phụ đề `.srt` (hoặc `.vtt`) vào video đang phát trên bất kỳ website nào, chạy trực tiếp từ console của DevTools — không cần cài extension.
 
-## Chạy nhanh (1 dòng, dán vào console)
+## Chạy nhanh — bản gộp 1 file duy nhất (phụ đề + chặn chuyển hướng)
+
+```js
+fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/all-in-one.js?v='+Date.now(),{cache:'no-store'}).then(r => r.text()).then(t => eval(t))
+```
+
+`all-in-one.js` chứa cả hai: SRT Subtitle Injector (bảng điều khiển góc phải) + Redirect Blocker (huy hiệu góc trái dưới, bấm để BẬT/TẮT). Chỉ muốn phụ đề, không chặn chuyển hướng thì dùng file riêng:
 
 ```js
 fetch('https://raw.githubusercontent.com/ontopcommunity/srt-subtitle-injector/main/subtitle-injector.js?v='+Date.now(),{cache:'no-store'}).then(r => r.text()).then(t => eval(t))

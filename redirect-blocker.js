@@ -268,6 +268,7 @@
     on() { state.enabled = true; renderBadge(); console.warn('[RedirectBlocker] BẬT'); },
     off() { state.enabled = false; renderBadge(); console.warn('[RedirectBlocker] TẮT'); },
     toggle() { state.enabled = !state.enabled; renderBadge(); console.warn('[RedirectBlocker] ' + (state.enabled ? 'BẬT' : 'TẮT')); },
+    get enabled() { return state.enabled; },
     get count() { return state.count; },
     get log() { return state.log.slice(); },
     _destroy() {

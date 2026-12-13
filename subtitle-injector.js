@@ -636,13 +636,16 @@
   }
   function applyAdBlock(on) {
     adBlockOn = !!on;
+    const blockerOn = !!(window.__redirectBlocker && window.__redirectBlocker.enabled);
     if (adBlockOn) {
       if (!origOpen) origOpen = window.open;
-      window.open = function () { return null; };   // chặn popunder / tab quảng cáo
+      if (!blockerOn) window.open = function () { return null; };   // chặn popunder / tab quảng cáo
       document.addEventListener('click', onAdClick, true);
       window.addEventListener('beforeunload', onBeforeUnload);
     } else {
-      if (origOpen) { window.open = origOpen; origOpen = null; }
+      // Bản gộp all-in-one: Redirect Blocker đang bật thì giữ nguyên
+      // window.open của nó, không khôi phục đè lên.
+      if (origOpen && !blockerOn) { window.open = origOpen; origOpen = null; }
       document.removeEventListener('click', onAdClick, true);
       window.removeEventListener('beforeunload', onBeforeUnload);
     }
